@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>POS ตัวอย่าง: เครื่องปริ้นและลิ้นชัก</title>
+<style>
+:root{--bg:#eef2f4;--card:#fff;--ink:#162b33;--line:#cfd9dd;--go:#0b6e69;--warn:#a85b00;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;padding:12px;max-width:480px;margin:auto}
+h1{font-size:20px;margin:4px 0 10px}h2{font-size:16px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}
+button,select{font:inherit;min-height:44px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--ink);padding:6px 12px}
+select{width:100%;margin:4px 0 8px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>button{flex:1}
+.items{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.go{background:var(--go);border-color:var(--go);color:#fff;width:100%;font-weight:700;margin-top:8px}
+button:disabled{opacity:.45}
+#status{font-weight:700;color:var(--warn)}#status.on{color:var(--go)}
+canvas{width:100%;max-width:300px;display:block;margin:auto;border:1px dashed var(--line);background:#fff}
+#log{font-size:14px;margin:0;padding-left:18px}
+</style>
+</head>
+<body>
+<h1>POS ตัวอย่าง</h1>
+
+<section>
+  <div id="status">ยังไม่ได้เชื่อมต่อ (โหมดจำลอง)</div>
+  <div class="row" style="margin-top:8px">
+    <button id="pick">เลือกเครื่องปริ้น</button>
+    <button id="retry">เชื่อมต่อใหม่</button>
+    <button id="drawer">เปิดลิ้นชัก</button>
+  </div>
+</section>
+
+<section>
+  <h2>สินค้า</h2>
+  <div class="items" id="items"></div>
+  <div id="cart" style="margin-top:8px">ยังไม่มีสินค้า</div>
+  <button class="go" id="pay" disabled>บันทึกใบเสร็จ</button>
+</section>
+
+<section>
+  <h2>ตั้งค่าหลังบันทึก</h2>
+  <select id="mode">
+    <option value="drawer-print">เปิดลิ้นชักก่อน แล้วปริ้น</option>
+    <option value="print-drawer">ปริ้นก่อน แล้วเปิดลิ้นชัก</option>
+    <option value="none">บันทึกอย่างเดียว</option>
+  </select>
+  <ul id="log"></ul>
+</section>
+
+<section><h2>ใบเสร็จล่าสุด</h2><canvas id="cv" width="384" height="100"></canvas></section>
+
+<script>
+const $=id=>document.getElementById(id);
+const PRODUCTS=[['น้ำดื่ม',10],['กาแฟเย็น',35],['ขนมปัง',20],['นมกล่อง',15]];
+const DRAWER=new Uint8Array([0x1B,0x70,0x00,0x19,0xFA]);
+let cart={},port=null,busy=false;
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const log=t=>{const li=document.createElement('li');li.textContent=t;$('log').prepend(li)};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+function status(t,on){$('status').textContent=t;$('status').className=on?'on':''}
+
+async function connect(p){
+  try{
+    if(!p.writable) await p.open({baudRate:9600});
+    port=p;status('เชื่อมต่อเครื่องปริ้นแล้ว',true);
+  }catch(e){port=null;status('เชื่อมต่อไม่ได้ เช็กว่าเปิดเครื่องปริ้นแล้วกดเชื่อมต่อใหม่')}
+}
+async function autoConnect(){
+  if(!('serial' in navigator)){status('เบราว์เซอร์นี้ต่อเครื่องปริ้นไม่ได้ (โหมดจำลอง)');return}
+  const ports=await navigator.serial.getPorts();
+  if(ports.length) await connect(ports[0]);
+}
+$('pick').onclick=async()=>{
+  if(!('serial' in navigator)) return log('ให้เปิดด้วย Chrome ผ่าน HTTPS');
+  try{
+    const p=await navigator.serial.requestPort();
+    for(const old of await navigator.serial.getPorts()) if(old!==p&&old.forget){await old.close().catch(()=>{});await old.forget()}
+    await connect(p);
+  }catch(e){log('ยังไม่ได้เลือกเครื่องปริ้น')}
+};
+$('retry').onclick=async()=>{if(port){await port.close().catch(()=>{});port=null}await autoConnect()};
+
+async function send(bytes,label){
+  if(!port){log('จำลอง: '+label);return true}
+  let w;
+  try{
+    w=port.writable.getWriter();
+    for(let i=0;i<bytes.length;i+=512){await w.write(bytes.slice(i,i+512));await sleep(15)}
+    w.releaseLock();log(label+' (ส่งคำสั่งแล้ว)');return true;
+  }catch(e){
+    if(w) w.releaseLock();
+    await port.close().catch(()=>{});port=null;
+    status('การเชื่อมต่อหลุด กดเชื่อมต่อใหม่');log(label+' ไม่สำเร็จ');return false;
+  }
+}
+
+/* วาดใบเสร็จเป็นภาพ เพื่อให้ภาษาไทยไม่เพี้ยน */
+function draw(bill){
+  const c=$('cv'),g=c.getContext('2d');
+  c.height=170+bill.lines.length*34;
+  g.fillStyle='#fff';g.fillRect(0,0,384,c.height);
+  g.fillStyle='#000';g.font='bold 30px sans-serif';g.textAlign='center';g.fillText('ร้านตัวอย่าง',192,38);
+  g.font='22px sans-serif';g.fillText(bill.time,192,70);
+  let y=112;
+  for(const l of bill.lines){g.textAlign='left';g.fillText(l.name+' x'+l.qty,4,y);g.textAlign='right';g.fillText(l.sum+' บาท',380,y);y+=34}
+  g.fillRect(0,y-18,384,2);
+  g.font='bold 28px sans-serif';g.textAlign='left';g.fillText('รวม',4,y+18);g.textAlign='right';g.fillText(bill.total+' บาท',380,y+18);
+}
+function raster(){
+  const c=$('cv'),h=c.height,d=c.getContext('2d').getImageData(0,0,384,h).data,out=[0x1B,0x40];
+  for(let top=0;top<h;top+=128){
+    const n=Math.min(128,h-top);
+    out.push(0x1D,0x76,0x30,0,48,0,n&255,n>>8);
+    for(let y=top;y<top+n;y++)for(let x=0;x<48;x++){
+      let b=0;for(let k=0;k<8;k++)if(d[(y*384+x*8+k)*4]<160)b|=128>>k;
+      out.push(b);
+    }
+  }
+  out.push(0x1B,0x64,3);
+  return new Uint8Array(out);
+}
+
+function render(){
+  const lines=Object.values(cart),total=lines.reduce((s,l)=>s+l.sum,0);
+  $('cart').textContent=lines.length?lines.map(l=>l.name+' x'+l.qty).join(', ')+' รวม '+total+' บาท':'ยังไม่มีสินค้า';
+  $('pay').disabled=!lines.length||busy;
+}
+for(const [name,price] of PRODUCTS){
+  const b=document.createElement('button');b.textContent=name+' '+price+' บาท';
+  b.onclick=()=>{const l=cart[name]||(cart[name]={name,qty:0,sum:0});l.qty++;l.sum+=price;render()};
+  $('items').append(b);
+}
+$('pay').onclick=async()=>{
+  if(busy) return;busy=true;
+  const lines=Object.values(cart),bill={time:new Date().toLocaleString('th-TH'),lines,total:lines.reduce((s,l)=>s+l.sum,0)};
+  const bills=JSON.parse(store.get('demoBills')||'[]');bills.push(bill);store.set('demoBills',JSON.stringify(bills));
+  cart={};render();$('log').textContent='';log('บันทึกใบเสร็จ '+bill.total+' บาท');draw(bill);
+  const steps={drawer:()=>send(DRAWER,'เปิดลิ้นชัก'),print:()=>send(raster(),'ปริ้นใบเสร็จ')};
+  const mode=$('mode').value;
+  if(mode!=='none') for(const s of mode.split('-')){await steps[s]();await sleep(300)}
+  busy=false;render();
+};
+$('drawer').onclick=async()=>{if(busy)return;busy=true;await send(DRAWER,'เปิดลิ้นชัก');busy=false;render()};
+$('mode').value=store.get('demoMode')||'drawer-print';
+$('mode').onchange=()=>store.set('demoMode',$('mode').value);
+autoConnect();
+</script>
+</body>
+</html>
