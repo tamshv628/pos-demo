@@ -47,6 +47,9 @@ canvas{width:100%;max-width:300px;display:block;margin:auto;border:1px dashed va
     <option value="print-drawer">ปริ้นก่อน แล้วเปิดลิ้นชัก</option>
     <option value="none">บันทึกอย่างเดียว</option>
   </select>
+  <label>ขนาดกระดาษ<select id="paper"><option value="384">58 มม.</option><option value="576">80 มม.</option></select></label>
+  <label>ความเข้ม<select id="dark"><option value="120">อ่อน</option><option value="160">ปกติ</option><option value="200">เข้ม</option></select></label>
+  <label>ขนาดตัวอักษร<select id="size"><option value="0.85">เล็ก</option><option value="1">ปกติ</option><option value="1.25">ใหญ่</option></select></label>
   <ul id="log"></ul>
 </section>
 
@@ -56,7 +59,7 @@ canvas{width:100%;max-width:300px;display:block;margin:auto;border:1px dashed va
 const $=id=>document.getElementById(id);
 const PRODUCTS=[['น้ำดื่ม',10],['กาแฟเย็น',35],['ขนมปัง',20],['นมกล่อง',15]];
 const DRAWER=new Uint8Array([0x1B,0x70,0x00,0x19,0xFA]);
-let cart={},port=null,busy=false;
+let cart={},port=null,busy=false,lastBill=null;
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 const log=t=>{const li=document.createElement('li');li.textContent=t;$('log').prepend(li)};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -100,23 +103,29 @@ async function send(bytes,label){
 
 /* วาดใบเสร็จเป็นภาพ เพื่อให้ภาษาไทยไม่เพี้ยน */
 function draw(bill){
-  const c=$('cv'),g=c.getContext('2d');
-  c.height=170+bill.lines.length*34;
-  g.fillStyle='#fff';g.fillRect(0,0,384,c.height);
-  g.fillStyle='#000';g.font='bold 30px sans-serif';g.textAlign='center';g.fillText('ร้านตัวอย่าง',192,38);
-  g.font='22px sans-serif';g.fillText(bill.time,192,70);
-  let y=112;
-  for(const l of bill.lines){g.textAlign='left';g.fillText(l.name+' x'+l.qty,4,y);g.textAlign='right';g.fillText(l.sum+' บาท',380,y);y+=34}
-  g.fillRect(0,y-18,384,2);
-  g.font='bold 28px sans-serif';g.textAlign='left';g.fillText('รวม',4,y+18);g.textAlign='right';g.fillText(bill.total+' บาท',380,y+18);
+  lastBill=bill;
+  const c=$('cv'),g=c.getContext('2d'),W=+$('paper').value,z=+$('size').value;
+  const font=(n,bold)=>g.font=(bold?'bold ':'')+Math.round(n*z)+'px sans-serif';
+  const row=34*z;
+  c.width=W;c.height=Math.ceil((170+bill.lines.length*68)*z);
+  g.fillStyle='#fff';g.fillRect(0,0,W,c.height);
+  g.fillStyle='#000';g.textAlign='center';font(30,true);g.fillText('ร้านตัวอย่าง',W/2,38*z);
+  font(22);g.fillText(bill.time,W/2,70*z,W-8);
+  let y=112*z;
+  for(const l of bill.lines){
+    g.textAlign='left';g.fillText(l.name+' x'+l.qty,4,y,W*0.62);
+    g.textAlign='right';g.fillText(l.sum+' บาท',W-4,y,W*0.34);y+=row;
+  }
+  g.fillRect(0,y-18*z,W,2);
+  font(28,true);g.textAlign='left';g.fillText('รวม',4,y+18*z);g.textAlign='right';g.fillText(bill.total+' บาท',W-4,y+18*z);
 }
 function raster(){
-  const c=$('cv'),h=c.height,d=c.getContext('2d').getImageData(0,0,384,h).data,out=[0x1B,0x40];
+  const c=$('cv'),W=c.width,h=c.height,bw=W/8,d=c.getContext('2d').getImageData(0,0,W,h).data,out=[0x1B,0x40],limit=+$('dark').value;
   for(let top=0;top<h;top+=128){
     const n=Math.min(128,h-top);
-    out.push(0x1D,0x76,0x30,0,48,0,n&255,n>>8);
-    for(let y=top;y<top+n;y++)for(let x=0;x<48;x++){
-      let b=0;for(let k=0;k<8;k++)if(d[(y*384+x*8+k)*4]<160)b|=128>>k;
+    out.push(0x1D,0x76,0x30,0,bw,0,n&255,n>>8);
+    for(let y=top;y<top+n;y++)for(let x=0;x<bw;x++){
+      let b=0;for(let k=0;k<8;k++)if(d[(y*W+x*8+k)*4]<limit)b|=128>>k;
       out.push(b);
     }
   }
@@ -147,6 +156,10 @@ $('pay').onclick=async()=>{
 $('drawer').onclick=async()=>{if(busy)return;busy=true;await send(DRAWER,'เปิดลิ้นชัก');busy=false;render()};
 $('mode').value=store.get('demoMode')||'drawer-print';
 $('mode').onchange=()=>store.set('demoMode',$('mode').value);
+for(const [id,def] of [['paper','384'],['dark','160'],['size','1']]){
+  $(id).value=store.get('demo_'+id)||def;
+  $(id).onchange=()=>{store.set('demo_'+id,$(id).value);if(lastBill)draw(lastBill)};
+}
 autoConnect();
 </script>
 </body>
